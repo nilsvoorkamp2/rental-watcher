@@ -141,8 +141,17 @@ def main():
     ap.add_argument("--baseline", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--selftest", type=int, default=0)
+    ap.add_argument("--test-notify", action="store_true",
+                    help="send one fake alert (uses your real topic + draft text), touch nothing else")
     a = ap.parse_args()
     cfg = json.loads(CONFIG.read_text())
+
+    if a.test_notify:
+        notify(cfg, {"url": "https://rentola.nl/", "title": "TEST", "description": "", "price": 950,
+                     "street": "TEST - not a real listing, Teststraat 1, Rotterdam", "city": "Rotterdam",
+                     "size": 55, "bedrooms": 1, "listed": ""})
+        print("test notification sent", file=sys.stderr)
+        return
 
     urls = rentola_urls()
     print(f"[sitemap] {len(urls)} listings nationwide", file=sys.stderr)

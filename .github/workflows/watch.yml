@@ -2,7 +2,12 @@ name: rental-watcher
 on:
   schedule:
     - cron: "2-59/5 * * * *"   # every 5 min at :02,:07,... (off the congested :00/:05 marks)
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      test_notify:
+        description: "Send ONE fake test alert (checks topic + draft text) instead of scanning"
+        type: boolean
+        default: false
 concurrency: { group: watcher, cancel-in-progress: false }
 jobs:
   run:
@@ -35,4 +40,8 @@ jobs:
           APPLICANT_NAMES: ${{ secrets.APPLICANT_NAMES }}
           APPLICANT_INTRO: ${{ secrets.APPLICANT_INTRO }}
           HOUSEHOLD_INCOME: ${{ secrets.HOUSEHOLD_INCOME }}
-      - run: python3 watcher.py
+      - name: Watch (or send test alert)
+        env:
+          TEST_NOTIFY: ${{ inputs.test_notify }}
+        run: |
+          if [ "$TEST_NOTIFY" = "true" ]; then python3 watcher.py --test-notify; else python3 watcher.py; fi
