@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Rental watcher: a self-hosted, free alternative to Stekkies.
+
+Flow per run:  fetch source -> find NEW listings -> apply your filters -> push notification.
+Stdlib only, so it runs anywhere (laptop cron, Raspberry Pi, GitHub Actions).
+
+Usage:
+  python3 watcher.py --baseline        # first run: remember what exists, notify nothing
+  python3 watcher.py                   # normal run (use from cron / Actions)
+  python3 watcher.py --dry-run         # print matches instead of sending notifications
+  python3 watcher.py --selftest 40     # run the filters on ~40 currently listed Rotterdam
+                                       # listings, to tune config.json without waiting
+"""
+import argparse, gzip, json, re, sys, time, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+HERE = Path(__file__).parent
+CONFIG = HERE / "config.json"
+STATE = HERE / "state.json"
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+
+def http_get(url, timeout=30, retries=2):
+    last = None
+    for i in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Encoding": "gzip"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = r.read()
+                if r.headers.get("Content-Encoding") == "gzip":
+                    data = gzip.decompress(data)
+                return data.decode("utf-8", "replace")
+        except Exception as e:  # noqa: BLE001 - network errors are expected, retry then give up
+            last = e
+            time.sleep(1.5 * (i + 1))
+    raise RuntimeError(f"GET {url} failed: {last}")
+
+
+# ---------------------------------------------------------------- source: Rentola
+# Rentola/Huurportaal is an aggregator of broker + landlord listings. Its sitemap lists every
+# listing URL, so "new listing" == "URL we haven't seen". Detail pages carry schema.org JSON-LD.
+SITEMAP = "https://rentola.nl/server-sitemap-listings/0.xml"
+
+
+def rentola_urls():
+    xml = http_get(SITEMAP, timeout=60)
+    root = ET.fromstring(xml)
+    ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+    return [e.text.strip() for e in root.findall("s:url/s:loc", ns)]
+
+
+def parse_listing(url):
+    html = http_get(url)
+    for m in re.finditer(r'<script type="application/ld\+json">(.*?)</script>', html, re.S):
+        try:
+            d = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            continue
+        if d.get("@type") != "RealEstateListing":
+            continue
+        o = d.get("offers") or {}
+        it = o.get("itemOffered") or {}
+        addr = it.get("address") or {}
+        return {
+            "url": url,
+            "title": d.get("name", ""),
+            "description": d.get("description", ""),
+            "price": o.get("price"),
+            "street": addr.get("streetAddress", ""),
+            "city": addr.get("addressLocality", ""),
+            "size": (it.get("floorSize") or {}).get("value"),
+            "bedrooms": (it.get("numberOfBedrooms") or {}).get("value"),
+            "listed": o.get("validFrom", ""),
+        }
+    return None
+
+
+# ---------------------------------------------------------------- filtering
+def match(l, cfg):
+    """Return (ok, reason). Strict on purpose: aggregator data contains rooms, short-lets, etc."""
+    f = cfg["filters"]
+    if l["price"] is None or not (f["min_price"] <= l["price"] <= f["max_price"]):
+        return False, f"price {l['price']}"
+    if (l["city"] or "").lower() not in [c.lower() for c in f["cities"]] and \
+       not any(c.lower() in (l["street"] or "").lower() for c in f["cities"]):
+        return False, f"city {l['city']}"
+    b = l["bedrooms"]
+    # Many listings omit the bedroom count. Don't lose a real candidate over missing data:
+    # pass it through (size/keyword filters still apply) and flag it in the notification.
+    if b is not None and not (f["min_bedrooms"] <= b <= f["max_bedrooms"]):
+        return False, f"bedrooms {b}"
+    if l["size"] is None or l["size"] < f["min_size_m2"]:
+        return False, f"size {l['size']}"
+    text = f"{l['title']} {l['description']}".lower()
+    for w in f["exclude_words"]:
+        if w.lower() in text:
+            return False, f"excluded word '{w}'"
+    inc = cfg.get("household_gross_monthly_income")
+    if inc and inc < l["price"] * f["income_multiple"]:
+        return False, f"income {inc} < {f['income_multiple']}x rent"
+    return True, "ok"
+
+
+# ---------------------------------------------------------------- notify
+def fill_template(cfg, l):
+    return cfg["reaction_template"].format(
+        address=l["street"].split(",")[0] or l["title"], price=int(l["price"]), **cfg["applicants"])
+
+
+def notify(cfg, l):
+    n = cfg["notify"]
+    if n["ntfy_topic"].startswith("CHANGE-ME"):
+        raise SystemExit("ntfy_topic is still the placeholder: set the NTFY_TOPIC secret / config value")
+    need = int(l["price"] * cfg["filters"]["income_multiple"])
+    bdr = f"{l['bedrooms']} bdr" if l["bedrooms"] is not None else "bedrooms unknown - check!"
+    body = (f"EUR {int(l['price'])}/m | {l['size']} m2 | {bdr}\n"
+            f"{l['street']}\n"
+            f"Needs ~EUR {need}/m combined gross income ({cfg['filters']['income_multiple']}x rule)\n\n"
+            f"Draft reaction:\n{fill_template(cfg, l)}")
+    headers = {
+        "Title": f"New: {l['street'].split(',')[0]} EUR {int(l['price'])}".encode("ascii", "ignore").decode(),
+        "Click": l["url"],
+        "Priority": "high",
+        "Tags": "house",
+    }
+    if n.get("email"):
+        headers["Email"] = n["email"]
+    req = urllib.request.Request(f"https://ntfy.sh/{n['ntfy_topic']}", data=body.encode("utf-8"),
+                                 headers=headers, method="POST")
+    urllib.request.urlopen(req, timeout=20).read()
+
+
+# ---------------------------------------------------------------- main
+def load_state():
+    return json.loads(STATE.read_text()) if STATE.exists() else {"seen": []}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--baseline", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--selftest", type=int, default=0)
+    a = ap.parse_args()
+    cfg = json.loads(CONFIG.read_text())
+
+    urls = rentola_urls()
+    print(f"[sitemap] {len(urls)} listings nationwide", file=sys.stderr)
+
+    if a.selftest:  # tune filters on what is online right now
+        cand = [u for u in urls if "rotterdam" in u.lower()][: a.selftest]
+        hits = 0
+        for u in cand:
+            l = parse_listing(u)
+            if not l:
+                continue
+            ok, why = match(l, cfg)
+            hits += ok
+            print(("MATCH " if ok else "skip  ") + f"{why:28} {int(l['price'] or 0):>5} {l['size']}m2 "
+                  f"{l['bedrooms']}bdr  {l['street'][:40]}  {l['url']}")
+            time.sleep(0.5)
+        print(f"{hits}/{len(cand)} matched", file=sys.stderr)
+        return
+
+    state = load_state()
+    seen = set(state["seen"])
+    if a.baseline or not seen:
+        STATE.write_text(json.dumps({"seen": sorted(urls)}))
+        print(f"baseline saved ({len(urls)} listings), no notifications sent", file=sys.stderr)
+        return
+
+    new = [u for u in urls if u not in seen]
+    # Check Rotterdam-looking URLs first; anything beyond the per-run cap stays UNSEEN and is
+    # picked up next run (never silently skipped).
+    new.sort(key=lambda u: "rotterdam" not in u.lower())
+    cap = cfg.get("max_new_per_run", 300)
+    print(f"{len(new)} new listings (processing up to {cap})", file=sys.stderr)
+    sent = 0
+    for u in new[:cap]:
+        try:
+            l = parse_listing(u)
+        except Exception as e:  # noqa: BLE001
+            print(f"skip {u}: {e}", file=sys.stderr)
+            continue  # not marked seen -> retried next run
+        seen.add(u)
+        if not l:
+            continue
+        ok, why = match(l, cfg)
+        if ok:
+            sent += 1
+            if a.dry_run:
+                print("MATCH", l["url"], l["price"], l["street"])
+            else:
+                notify(cfg, l)
+        time.sleep(0.5)  # be polite
+    if not a.dry_run:
+        STATE.write_text(json.dumps({"seen": sorted(seen & set(urls))}))
+    print(f"{sent} matches", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

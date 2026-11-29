@@ -1,0 +1,41 @@
+{
+  "filters": {
+    "cities": [
+      "Rotterdam"
+    ],
+    "min_price": 500,
+    "max_price": 1100,
+    "min_bedrooms": 1,
+    "max_bedrooms": 2,
+    "min_size_m2": 30,
+    "income_multiple": 3,
+    "exclude_words": [
+      "student",
+      "studenten",
+      "kamer in",
+      "room in",
+      "short let",
+      "short-let",
+      "shortstay",
+      "short stay",
+      "onderhuur",
+      "doelgroep",
+      "gedeelde",
+      "shared",
+      "delen met",
+      "senioren",
+      "55+"
+    ]
+  },
+  "household_gross_monthly_income": null,
+  "notify": {
+    "ntfy_topic": "CHANGE-ME-set-via-NTFY_TOPIC-secret",
+    "email": ""
+  },
+  "applicants": {
+    "names": "[set via APPLICANT_NAMES secret]",
+    "intro": "[set via APPLICANT_INTRO secret]"
+  },
+  "reaction_template": "Beste verhuurder,\n\nWij hebben veel interesse in de woning aan de {address} (EUR {price}). {intro}. We zoeken een rustige, langdurige woning in Rotterdam en kunnen snel een bezichtiging plannen. Graag ontvangen wij meer informatie.\n\nMet vriendelijke groet,\n{names}",
+  "max_new_per_run": 300
+}

@@ -1,0 +1,38 @@
+name: rental-watcher
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"   # every 5 min at :02,:07,... (off the congested :00/:05 marks)
+  workflow_dispatch: {}
+concurrency: { group: watcher, cancel-in-progress: false }
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore seen-listings state
+        uses: actions/cache@v4
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+      - name: Build private config from secrets (nothing personal lives in the repo)
+        run: |
+          python3 - <<'PY'
+          import json, os
+          c = json.load(open("config.json"))
+          e = os.environ
+          if e.get("NTFY_TOPIC"): c["notify"]["ntfy_topic"] = e["NTFY_TOPIC"]
+          if e.get("NOTIFY_EMAIL"): c["notify"]["email"] = e["NOTIFY_EMAIL"]
+          if e.get("APPLICANT_NAMES"): c["applicants"]["names"] = e["APPLICANT_NAMES"]
+          if e.get("APPLICANT_INTRO"): c["applicants"]["intro"] = e["APPLICANT_INTRO"]
+          if e.get("HOUSEHOLD_INCOME"): c["household_gross_monthly_income"] = float(e["HOUSEHOLD_INCOME"])
+          json.dump(c, open("config.json", "w"))
+          PY
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+          APPLICANT_NAMES: ${{ secrets.APPLICANT_NAMES }}
+          APPLICANT_INTRO: ${{ secrets.APPLICANT_INTRO }}
+          HOUSEHOLD_INCOME: ${{ secrets.HOUSEHOLD_INCOME }}
+      - run: python3 watcher.py
