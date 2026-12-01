@@ -87,7 +87,7 @@ def match(l, cfg):
     if city:
         city_ok = city in cities
     else:  # no locality given: accept only "..., <City>" in the address, not e.g. "Rotterdamseweg"
-        city_ok = any(re.search(r",\s*" + re.escape(c) + r"\b", (l["street"] or "").lower()) for c in cities)
+        city_ok = any(re.search(r"(^|,|\b\d{4}\s?[a-z]{2})\s*" + re.escape(c) + r"\b", (l["street"] or "").lower()) for c in cities)
     if not city_ok:
         return False, f"city {l['city']}"
     b = l["bedrooms"]
