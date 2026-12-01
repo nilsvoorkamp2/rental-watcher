@@ -82,8 +82,13 @@ def match(l, cfg):
     f = cfg["filters"]
     if l["price"] is None or not (f["min_price"] <= l["price"] <= f["max_price"]):
         return False, f"price {l['price']}"
-    if (l["city"] or "").lower() not in [c.lower() for c in f["cities"]] and \
-       not any(c.lower() in (l["street"] or "").lower() for c in f["cities"]):
+    cities = [c.lower() for c in f["cities"]]
+    city = (l["city"] or "").strip().lower()
+    if city:
+        city_ok = city in cities
+    else:  # no locality given: accept only "..., <City>" in the address, not e.g. "Rotterdamseweg"
+        city_ok = any(re.search(r",\s*" + re.escape(c) + r"\b", (l["street"] or "").lower()) for c in cities)
+    if not city_ok:
         return False, f"city {l['city']}"
     b = l["bedrooms"]
     # Many listings omit the bedroom count. Don't lose a real candidate over missing data:
@@ -96,10 +101,30 @@ def match(l, cfg):
     for w in f["exclude_words"]:
         if w.lower() in text:
             return False, f"excluded word '{w}'"
+    # Phrases that really mean "students only" / "shared home" - plain words like "student" also
+    # appear in harmless text ("also open to students", "ideal for students and young professionals").
+    for pat in f.get("exclude_patterns", []):
+        m = re.search(pat, text)
+        if m:
+            return False, f"excluded phrase '{m.group(0)[:30]}'"
     inc = cfg.get("household_gross_monthly_income")
     if inc and inc < l["price"] * f["income_multiple"]:
         return False, f"income {inc} < {f['income_multiple']}x rent"
     return True, "ok"
+
+
+# ---------------------------------------------------------------- dedupe helpers
+def canon(url):
+    """The sitemap lists many listings twice (/listings/x and /en/listings/x)."""
+    return url.replace("/en/listings/", "/listings/")
+
+
+def dedupe_key(l):
+    """Same flat posted by several brokers = same street+price. No street number -> use the URL."""
+    street = (l["street"] or "").split(",")[0].strip().lower()
+    if not re.search(r"\d", street):
+        return canon(l["url"])
+    return f"{street}|{int(l['price'])}"
 
 
 # ---------------------------------------------------------------- notify
@@ -133,7 +158,7 @@ def notify(cfg, l):
 
 # ---------------------------------------------------------------- main
 def load_state():
-    return json.loads(STATE.read_text()) if STATE.exists() else {"seen": []}
+    return json.loads(STATE.read_text()) if STATE.exists() else {"seen": [], "alerted": []}
 
 
 def main():
@@ -174,7 +199,7 @@ def main():
     state = load_state()
     seen = set(state["seen"])
     if a.baseline or not seen:
-        STATE.write_text(json.dumps({"seen": sorted(urls)}))
+        STATE.write_text(json.dumps({"seen": sorted(urls), "alerted": []}))
         print(f"baseline saved ({len(urls)} listings), no notifications sent", file=sys.stderr)
         return
 
@@ -184,27 +209,41 @@ def main():
     new.sort(key=lambda u: "rotterdam" not in u.lower())
     cap = cfg.get("max_new_per_run", 300)
     print(f"{len(new)} new listings (processing up to {cap})", file=sys.stderr)
-    sent = 0
-    for u in new[:cap]:
+    alerted = set(state.get("alerted", []))
+    done = set()
+    sent = unparsed = processed = 0
+    for u in new:
+        if processed >= cap:
+            break  # the rest stays UNSEEN and is picked up next run
+        c = canon(u)
+        if c in done:  # same listing under its /en/ twin, already handled this run
+            seen.add(u)
+            continue
         try:
             l = parse_listing(u)
         except Exception as e:  # noqa: BLE001
             print(f"skip {u}: {e}", file=sys.stderr)
             continue  # not marked seen -> retried next run
+        processed += 1
         seen.add(u)
+        done.add(c)
         if not l:
+            unparsed += 1
             continue
         ok, why = match(l, cfg)
         if ok:
-            sent += 1
-            if a.dry_run:
-                print("MATCH", l["url"], l["price"], l["street"])
-            else:
-                notify(cfg, l)
+            key = dedupe_key(l)
+            if key not in alerted:
+                alerted.add(key)
+                sent += 1
+                if a.dry_run:
+                    print("MATCH", l["url"], l["price"], l["street"])
+                else:
+                    notify(cfg, l)
         time.sleep(0.5)  # be polite
     if not a.dry_run:
-        STATE.write_text(json.dumps({"seen": sorted(seen & set(urls))}))
-    print(f"{sent} matches", file=sys.stderr)
+        STATE.write_text(json.dumps({"seen": sorted(seen & set(urls)), "alerted": sorted(alerted)}))
+    print(f"{sent} matches, {processed} processed, {unparsed} pages without listing data", file=sys.stderr)
 
 
 if __name__ == "__main__":

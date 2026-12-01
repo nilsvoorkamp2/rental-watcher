@@ -10,8 +10,6 @@
     "min_size_m2": 30,
     "income_multiple": 3,
     "exclude_words": [
-      "student",
-      "studenten",
       "kamer in",
       "room in",
       "short let",
@@ -20,11 +18,17 @@
       "short stay",
       "onderhuur",
       "doelgroep",
-      "gedeelde",
-      "shared",
       "delen met",
       "senioren",
       "55+"
+    ],
+    "exclude_patterns": [
+      "(alleen|enkel|uitsluitend|exclusief)\\s+(geschikt\\s+|beschikbaar\\s+)?voor\\s+studenten",
+      "studenten\\s+only|students\\s+only|only\\s+(for|available\\s+to)\\s+students",
+      "studentenwoning|studentenkamer|studentenhuis|student\\s+accommodation|student\\s+housing",
+      "ben\\s+jij\\s+student",
+      "gedeelde\\s+(keuken|badkamer|douche|woonkamer|sanitair|voorzieningen)|gedeeld\\s+sanitair|shared\\s+(kitchen|bathroom|living)",
+      "medehuurder"
     ]
   },
   "household_gross_monthly_income": null,
