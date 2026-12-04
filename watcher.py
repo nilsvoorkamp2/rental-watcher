@@ -290,9 +290,9 @@ def main():
             if key not in alerted:
                 alerted.add(key)
                 sent += 1
-                if a.dry_run:
-                    print("MATCH", l["url"], l["price"], l["street"])
-                else:
+                print(f"ALERT {l['url']} | EUR {int(l['price'])} | {l['street']} | "
+                      f"broker: {l.get('broker') or 'not stated'}", file=sys.stderr)
+                if not a.dry_run:
                     notify(cfg, l)
         time.sleep(0.5)  # be polite
     if not a.dry_run:
