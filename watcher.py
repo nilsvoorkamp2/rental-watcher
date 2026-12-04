@@ -62,7 +62,9 @@ def parse_listing(url):
         o = d.get("offers") or {}
         it = o.get("itemOffered") or {}
         addr = it.get("address") or {}
+        log_structure_once(d)
         return {
+            "broker": guess_broker(url, d.get("description", "")),
             "url": url,
             "title": d.get("name", ""),
             "description": d.get("description", ""),
@@ -74,6 +76,51 @@ def parse_listing(url):
             "listed": o.get("validFrom", ""),
         }
     return None
+
+
+# ---------------------------------------------------------------- broker (best effort)
+# Rentola charges tenants to contact landlords, so the alert names the broker: search the address
+# on the broker's own site / Pararius / Funda and contact them there for free.
+_BROKER_WORDS = re.compile(
+    r"(b-v|bv|vastgoed|makelaar|makelaars|makelaardij|beheer|rent|verhuur|wonen|residential|"
+    r"properties|real-estate|housing|management|vastgoedbeheer)", re.I)
+_KNOWN_PREFIX = ("mvgm", "liv-residential", "vesteda", "woonstad", "rotsius")
+_DESC_BROKER = re.compile(
+    r"((?:[A-Z][\w&'\-\.]*\s){1,4}(?:B\.V\.|BV|Vastgoed|Makelaars|Makelaardij|Verhuurmakelaars?|"
+    r"Vastgoedbeheer|Beheer|Real Estate|Residential))")
+
+
+def guess_broker(url, description):
+    """Return a broker/landlord name guessed from the URL slug or description, else None."""
+    slug = url.rstrip("/").rsplit("/", 1)[-1].lower()
+    for p in _KNOWN_PREFIX:
+        if slug.startswith(p + "-"):
+            return p.replace("-", " ").upper() if p == "mvgm" else p.replace("-", " ").title()
+    m = re.search(r"-rotterdam-(.+?)-[pb][0-9a-f]{5,7}$", slug)
+    if m:
+        cand = m.group(1)
+        if _BROKER_WORDS.search(cand) and not re.search(r"\d", cand):
+            return " ".join(t.upper() if len(t) <= 2 else t.title() for t in cand.split("-")).replace(
+                "B V", "B.V.").replace("D S", "D&S")
+    m = _DESC_BROKER.search(description or "")
+    if m:
+        return re.sub(r"\s+", " ", m.group(1)).strip()
+    return None
+
+
+_logged_keys = False
+
+
+def log_structure_once(d):
+    """Passive diagnostic: log which data fields a listing page offers (no extra requests)."""
+    global _logged_keys
+    if _logged_keys:
+        return
+    _logged_keys = True
+    off = d.get("offers") or {}
+    extra = {k: str(v)[:60] for k, v in {**d, **off}.items()
+             if re.search(r"(?i)landlord|agent|agency|owner|seller|provider|organization|publisher|offeredby", k)}
+    print(f"[structure] listing keys={sorted(d)} offer keys={sorted(off)} broker-like={extra}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------- filtering
@@ -139,8 +186,15 @@ def notify(cfg, l):
         raise SystemExit("ntfy_topic is still the placeholder: set the NTFY_TOPIC secret / config value")
     need = int(l["price"] * cfg["filters"]["income_multiple"])
     bdr = f"{l['bedrooms']} bdr" if l["bedrooms"] is not None else "bedrooms unknown - check!"
+    broker = l.get("broker")
+    contact = (f"Broker (guessed from listing): {broker}\n"
+               f"Tip: search this address on {broker}'s own site, Pararius or Funda and contact them "
+               f"directly - Rentola reportedly charges to contact landlords.\n") if broker else (
+              "Broker: not stated. Search this address on Pararius/Funda to contact the landlord "
+              "directly - Rentola reportedly charges to contact landlords.\n")
     body = (f"EUR {int(l['price'])}/m | {l['size']} m2 | {bdr}\n"
             f"{l['street']}\n"
+            f"{contact}"
             f"Needs ~EUR {need}/m combined gross income ({cfg['filters']['income_multiple']}x rule)\n\n"
             f"Draft reaction:\n{fill_template(cfg, l)}")
     headers = {
@@ -174,7 +228,7 @@ def main():
     if a.test_notify:
         notify(cfg, {"url": "https://rentola.nl/", "title": "TEST", "description": "", "price": 950,
                      "street": "TEST - not a real listing, Teststraat 1, Rotterdam", "city": "Rotterdam",
-                     "size": 55, "bedrooms": 1, "listed": ""})
+                     "size": 55, "bedrooms": 1, "listed": "", "broker": "Test Broker B.V."})
         print("test notification sent", file=sys.stderr)
         return
 
